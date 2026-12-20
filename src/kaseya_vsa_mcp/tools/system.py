@@ -84,7 +84,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
         return await run_tool("kaseya_vsa_list_machine_groups", client_factory, action)
 
     @mcp.tool(
-        annotations=READ_ONLY,
+        annotations=READ_ONLY.model_copy(update={"destructiveHint": False}),
         meta={"category": "system", "tags": ["system", "organization"]},
     )
     async def kaseya_vsa_get_organization(orgId: RecordId) -> str:
@@ -96,7 +96,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
         return await run_tool("kaseya_vsa_get_organization", client_factory, action)
 
     @mcp.tool(
-        annotations=READ_ONLY,
+        annotations=READ_ONLY.model_copy(update={"destructiveHint": False}),
         meta={"category": "system", "tags": ["system", "machine_group"]},
     )
     async def kaseya_vsa_get_machine_group(machineGroupId: RecordId) -> str:
