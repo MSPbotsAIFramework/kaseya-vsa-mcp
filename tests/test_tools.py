@@ -26,6 +26,8 @@ A = {"agentId"}
 # Tool names are a public contract: existing agents and tenant connections
 # depend on them. Changing this snapshot is a breaking change.
 EXPECTED_TOOLS: dict[str, set[str]] = {
+    "kaseya_vsa_get_organization": {"orgId"},
+    "kaseya_vsa_get_machine_group": {"machineGroupId"},
     "kaseya_vsa_list_agents": set(),
     "kaseya_vsa_get_agent": A,
     "kaseya_vsa_get_software_inventory": A,
@@ -91,7 +93,9 @@ def test_endpoint_actions_need_confirm(tools, name):
     assert "explicitly ask" in tools[name].description
 
 
-@pytest.mark.parametrize("name", sorted(n for n, p in UPSTREAM_PARAMS.items() if "top" in p))
+@pytest.mark.parametrize(
+    "name", sorted(n for n, p in UPSTREAM_PARAMS.items() if "top" in p)
+)
 def test_paged_lists_cap_top_at_200(tools, name):
     top = tools[name].inputSchema["properties"]["top"]
     assert top["maximum"] == 200
@@ -123,9 +127,57 @@ def test_instructions_budget():
 )
 def test_error_envelope(status, code, retryable):
     envelope = json.loads(VsaError(status, "boom").to_envelope())
-    assert envelope == {"error": {"code": code, "message": "boom", "retryable": retryable}}
+    assert envelope == {
+        "error": {"code": code, "message": "boom", "retryable": retryable}
+    }
 
 
 def test_tool_without_credentials_returns_not_configured():
-    content, _ = asyncio.run(create_mcp_server().call_tool("kaseya_vsa_list_agents", {}))
+    content, _ = asyncio.run(
+        create_mcp_server().call_tool("kaseya_vsa_list_agents", {})
+    )
     assert json.loads(content[0].text)["error"]["code"] == "not_configured"
+
+
+@pytest.mark.parametrize(
+    "path,kind", [("orgs", "Org"), ("machinegroups", "MachineGroup")]
+)
+@pytest.mark.parametrize(
+    "case", ["ok", "hidden", "other", "changed", "array", "multiple"]
+)
+def test_visible_summary(path, kind, case):
+    from unittest.mock import AsyncMock, call
+
+    from kaseya_vsa_mcp.tools.system import _summary
+
+    value = "10158420681076233316854711"
+    route = f"system/{path}"
+    key = kind + "Id"
+    name = kind + "Name"
+    row = {key: int(value), name: "Sample", "ContactInfo": "omit"}
+    detail = {**row}
+    if case == "other":
+        detail[key] = 1
+    if case == "changed":
+        detail[name] = "Changed"
+    client = AsyncMock()
+    client.get.side_effect = [
+        {"Result": [] if case == "hidden" else [row]},
+        {
+            "Result": [detail, detail]
+            if case == "multiple"
+            else [detail]
+            if case == "array"
+            else detail
+        },
+    ]
+    pending = _summary(client, route, kind, value)
+    if case in ("ok", "array"):
+        assert asyncio.run(pending) == {key: value, name: "Sample"}
+    else:
+        with pytest.raises(VsaError):
+            asyncio.run(pending)
+    calls = [call(route, {"$top": 1, "$filter": f"{key} eq {value}M"})]
+    if case != "hidden":
+        calls.append(call(route + "/" + value))
+    assert client.get.await_args_list == calls

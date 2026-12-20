@@ -119,7 +119,7 @@ tools that change the endpoint and need `confirm: true`.
 | Patches | `kaseya_vsa_get_patch_status` (**agentId**, skip); **confirm**: `kaseya_vsa_deploy_patches_now` (**agentId**) |
 | Procedures | `kaseya_vsa_list_procedures` (**agentId**, top, skip); **confirm**: `kaseya_vsa_run_procedure` (**agentId**, **procedureId**) |
 | Monitoring | `kaseya_vsa_list_alarms` (filter, top, skip, include_closed), `kaseya_vsa_list_tickets` (filter, top, skip, service_desk_id) |
-| System | `kaseya_vsa_list_organizations` (top, skip, filter), `kaseya_vsa_list_machine_groups` (top, skip, filter) |
+| System | `kaseya_vsa_list_organizations` (top, skip, filter), `kaseya_vsa_list_machine_groups` (top, skip, filter), `kaseya_vsa_get_organization` (orgId), `kaseya_vsa_get_machine_group` (machineGroupId) |
 
 Errors come back as a JSON envelope instead of an exception:
 
@@ -179,7 +179,7 @@ uv run pytest
 
 ## Delivery notes
 
-- **Tool count (12).** Kept as is because the tool names are an existing contract; every earlier
+- **Tool count (14).** Two summary lookups verify the same ID and name in the caller’s filtered list and detail response. Use decimal strings for IDs. See the [VSA R9.5 REST guide](https://help.kaseya.com/webhelp/EN/RESTAPI/9050000/EN_restapiguide_R95.pdf), checked 2026-12-21. Every earlier
   parameter is still accepted.
 - **Routes follow the VSA REST API** as implemented by Kaseya's own VSAModule PowerShell module.
   Older versions called routes that do not exist; now: software `/assetmgmt/audit/{id}/software/...`
