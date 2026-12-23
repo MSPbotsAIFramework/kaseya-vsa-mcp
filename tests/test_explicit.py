@@ -8,6 +8,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from kaseya_vsa_mcp.tools import explicit
+from kaseya_vsa_mcp.tools import generated as G
 from kaseya_vsa_mcp.tools.generated_ops import OPS
 from kaseya_vsa_mcp.__main__ import build_http_app
 from kaseya_vsa_mcp.server import create_mcp_server
@@ -65,7 +66,7 @@ def test_listed_only_with_the_header(rpc):
     after = tools(rpc("tools/list", headers=OPEN))
     assert before == original  # without the header the list is exactly what it was
     new = set(after) - set(before)
-    assert new == {op["name"] for op in OPS if op["cls"] == "read" and op["name"] not in original}
+    assert new == {op["name"] for op in OPS if op["name"] not in original and op["name"] not in G.NEVER_SERVED}
     assert READ in new
     assert all(after[n]["_meta"][explicit.MARK] is True for n in new)
     assert {n: after[n] for n in before} == before  # the tools in use are listed exactly as before
@@ -85,11 +86,20 @@ def test_a_new_tool_runs_with_the_header(rpc):
 
 
 @pytest.mark.parametrize("cls", ["write", "high_risk", "restricted_read"])
-def test_the_header_does_not_open_writes_or_secrets(rpc, cls):
-    names = [op["name"] for op in OPS if op["cls"] == cls]
+def test_every_class_is_listed_only_with_the_header(rpc, cls):
+    names = [op["name"] for op in OPS if op["cls"] == cls and op["name"] not in G.NEVER_SERVED]
     assert names
+    assert not set(names) & set(tools(rpc("tools/list")))
     listed = tools(rpc("tools/list", headers=OPEN))
-    assert not set(names) & set(listed)
+    assert set(names) <= set(listed)
     for name in names[:20]:
+        assert rpc("tools/call", {"name": name, "arguments": {}})["isError"]
+    assert not rpc.sent
+
+
+def test_secret_returning_tools_are_never_listed_or_run(rpc):
+    listed = tools(rpc("tools/list", headers=OPEN))
+    for name in G.NEVER_SERVED:
+        assert name not in listed
         assert rpc("tools/call", {"name": name, "arguments": {}}, OPEN)["isError"]
     assert not rpc.sent

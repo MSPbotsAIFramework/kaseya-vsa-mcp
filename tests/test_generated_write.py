@@ -10,10 +10,13 @@ from kaseya_vsa_mcp.tools import generated as G
 from kaseya_vsa_mcp.tools import generated_shape
 from kaseya_vsa_mcp.tools.generated_ops import OPS
 
+ALL = ("read", "restricted_read", "write", "high_risk")
+SERVED_OPS = [o for o in OPS if o["name"] not in G.NEVER_SERVED]
+
 CHANGING = [o for o in OPS if o["cls"] in ("write", "high_risk")]
 
 
-def _app(handler, served=("read",), names=None):
+def _app(handler, served=ALL, names=None):
     def transport(request):
         if request.url.path.endswith("/auth"):
             return httpx.Response(200, json={"Result": {"Token": "t", "SessionExpiration": "2999-01-01T00:00:00Z"}, "ResponseCode": 0})
@@ -22,7 +25,7 @@ def _app(handler, served=("read",), names=None):
     http = httpx.AsyncClient(transport=httpx.MockTransport(transport))
     client = VsaClient(VsaCredentials("https://vsa.example.test/api/v1.0", "u", "p"), http_client=http)
     app = FastMCP("t")
-    G.register(app, lambda: client, check_grant=lambda n: True, served=served, shape=generated_shape.shape,
+    G.register(app, lambda: client, check_grant=lambda n: True, served=served, shape=generated_shape.shape, guard=generated_shape.guard,
                existing=[o["name"] for o in OPS if names is not None and o["name"] not in names])
     return app
 
@@ -48,21 +51,22 @@ def test_every_changing_tool_says_what_it_changes():
 
 @pytest.mark.asyncio
 async def test_descriptions_and_no_confirm():
-    app = _app(lambda r: httpx.Response(200, json={}), served=("read", "restricted_read", "write", "high_risk"))
+    app = _app(lambda r: httpx.Response(200, json={}))
     tools = {t.name: t for t in await app.list_tools()}
-    assert len(tools) == len(OPS)
+    assert len(tools) == len(SERVED_OPS) and not set(tools) & G.NEVER_SERVED
     for o in CHANGING:
         t = tools[o["name"]]
         assert "confirm" not in t.inputSchema["properties"]
-        assert "changes data" in t.description and G.EFFECTS[o["name"]] in t.description
+        assert ("changes data" in t.description or "high risk" in t.description) and G.EFFECTS[o["name"]] in t.description
         assert "[not yet tested with a live account]" in t.description
         assert t.meta["requiresExplicitGrant"] is True
     for t in tools.values():
         assert "[not yet tested with a live account]" in t.description
 
 
-def test_default_served_is_reads_only():
-    assert G.SERVED == ("read",)
+def test_all_classes_are_served_and_secret_returning_tools_are_not():
+    assert G.SERVED == ALL
+    assert not G.NEVER_SERVED
 
 
 @pytest.mark.asyncio
@@ -93,9 +97,9 @@ async def test_secrets_are_not_returned_by_a_change_answer():
 async def test_restricted_answer_drops_secret_keys():
     rows = [{"Name": "a", "Password": "s", "ProductKey": "K", "LicenseCode": "L", "Domain": "d"}]
     app = _app(lambda r: httpx.Response(200, json={"Result": rows, "ResponseCode": 0}),
-               served=("restricted_read",), names={"kaseya_vsa_gen_get_credentials", "kaseya_vsa_gen_get_software_licences"})
-    for name in ("kaseya_vsa_gen_get_credentials", "kaseya_vsa_gen_get_software_licences"):
-        out = await _call(app, name, {"agent_id": "1"})
+               served=("restricted_read",), names={"kaseya_vsa_gen_get_software_licences", "kaseya_vsa_gen_get_current_user"})
+    for name, args in (("kaseya_vsa_gen_get_software_licences", {"agent_id": "1"}), ("kaseya_vsa_gen_get_current_user", {})):
+        out = await _call(app, name, args)
         assert "Password" not in out and "ProductKey" not in out and "LicenseCode" not in out and '"Domain":"d"' in out
 
 
@@ -137,3 +141,38 @@ async def test_a_cut_page_says_to_use_a_smaller_top():
                names={"kaseya_vsa_gen_get_agents"})
     out = json.loads(await _call(app, "kaseya_vsa_gen_get_agents", {"top": 80, "skip": 10}))
     assert "smaller top" in out["paging"] and "skip=10" in out["paging"] and "skip=90" in out["paging"]
+
+
+SECRET = ("kaseya_vsa_gen_get_credentials", "kaseya_vsa_gen_create_agent_install_link_for_machine_group")
+
+
+@pytest.mark.asyncio
+async def test_secret_tools_say_so_and_return_plain_text_only_there():
+    body = {"Result": [{"UserName": "u", "Password": "hunter2", "Token": "tok"}], "ResponseCode": 0}
+    app = _app(lambda r: httpx.Response(200, json=body), names=set(SECRET) | {"kaseya_vsa_gen_get_current_user"})
+    tools = {t.name: t for t in await app.list_tools()}
+    for name in SECRET:
+        assert tools[name].description.startswith("Returns a password / secret in plain text")
+        assert tools[name].meta["requiresExplicitGrant"] is True
+    assert "hunter2" in await _call(app, "kaseya_vsa_gen_get_credentials", {"agent_id": "1"})
+    assert "hunter2" in await _call(app, "kaseya_vsa_gen_create_agent_install_link_for_machine_group", {"body": {"PartitionId": 1, "MachineGroupName": "g"}})
+    assert "hunter2" not in await _call(app, "kaseya_vsa_gen_get_current_user", {})
+
+
+@pytest.mark.asyncio
+async def test_custom_field_values_withheld_and_paging_text_uses_top_skip():
+    rows = {"Result": [{"FieldName": "Secret1", "FieldValue": "hunter2"}], "ResponseCode": 0}
+    app = _app(lambda r: httpx.Response(200, json=rows), names={"kaseya_vsa_gen_get_agent_custom_fields", "kaseya_vsa_gen_get_agents"})
+    out = await _call(app, "kaseya_vsa_gen_get_agent_custom_fields", {"agent_id": "1"})
+    assert "hunter2" not in out and "Secret1" in out
+    big = {"Result": [{"AgentId": i} for i in range(200)], "TotalRecords": 200, "ResponseCode": 0}
+    app = _app(lambda r: httpx.Response(200, json=big), names={"kaseya_vsa_gen_get_agents"})
+    out = await _call(app, "kaseya_vsa_gen_get_agents", {"top": 200})
+    assert "no paging parameter" not in out
+
+
+@pytest.mark.asyncio
+async def test_custom_field_value_cannot_be_filtered_on():
+    app = _app(lambda r: httpx.Response(200, json={"Result": [], "ResponseCode": 0}), names={"kaseya_vsa_gen_get_service_desk_custom_fields"})
+    out = json.loads(await _call(app, "kaseya_vsa_gen_get_service_desk_custom_fields", {"service_desk_id": "1", "filter": "FieldValue eq 'x'"}))
+    assert out["error"]["code"] == "invalid_argument"

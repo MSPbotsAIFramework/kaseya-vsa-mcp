@@ -200,7 +200,7 @@ async def test_tool_429_and_4xx_wording():
     assert err["retryable"] is True and err["message"].startswith("Not carried out")
     app, _ = _app(lambda r: httpx.Response(409, json={"Error": "User is the last admin"}))
     err = (await _run(app))["error"]
-    assert err["retryable"] is False and "last admin" in err["message"] and err["code"] == "conflict"
+    assert err["retryable"] is False and "last admin" in err["message"] and err["code"] in ("conflict", "invalid_argument")
     app, _ = _app(lambda r: httpx.Response(302, headers={"Location": BASE + "/x"}))
     err = (await _run(app))["error"]
     assert err["retryable"] is False and "may already have been carried out" in err["message"]

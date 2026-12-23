@@ -120,3 +120,13 @@ _SHORT = {
 }
 
 EFFECTS = {_P + k: v for k, v in _SHORT.items()}
+
+# A change is sent once and the client reports a bare 204 as {"no_content": true}, so an empty 200 confirms nothing.
+WRITE_KWARGS = {"strict_write": True}
+EMPTY_WRITE_UNKNOWN = True
+
+# Tools that return a credential or install link in plain text are served as gated tools; see SECRET_TOOLS.
+NEVER_SERVED = frozenset()
+
+PAGING_PARAMS = (("top", "skip"),)
+SECRET_TOOLS = ("kaseya_vsa_gen_get_credentials", "kaseya_vsa_gen_create_agent_install_link_for_machine_group")

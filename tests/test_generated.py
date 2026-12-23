@@ -95,7 +95,7 @@ def _no_sleep(monkeypatch):
 FACTORY = (lambda: VsaClient(VsaCredentials('https://vsa.example.test/api/v1.0', 'u', 'p')))
 EXTRA = [('GET', '/api/v1.0/auth', {'Result': {'Token': 'tok'}, 'ResponseCode': 0})]  # auth/token calls a vendor client makes before each request
 EXPECT = (lambda p: '/api/v1.0' + p)
-BY = {o["name"]: o for o in OPS}
+BY = {o["name"]: o for o in OPS if o["name"] not in G.NEVER_SERVED}
 
 
 def _val(p):
@@ -272,8 +272,9 @@ async def test_network_error_returns_envelope(monkeypatch, exc_cls):
 async def test_registry_complete_and_unique():
     app = _app()
     names = await _names(app)
-    assert len(OPS) == len(BY)
+    assert len(OPS) - len(G.NEVER_SERVED) == len(BY)
     assert set(BY) <= set(names)
+    assert not set(names) & G.NEVER_SERVED
 
 
 def test_slim_caps():
