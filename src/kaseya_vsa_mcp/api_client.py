@@ -208,7 +208,26 @@ class VsaClient:
     async def put(self, path: str, body: Any = None) -> Any:
         return await self.request("PUT", path, body=body)
 
-    async def request(self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        *,
+        json_body: Any = None,
+        headers: dict[str, str] | None = None,
+        content: str | bytes | None = None,
+        content_type: str | None = None,
+        side_effect: bool = False,
+        **_unused: Any,
+    ) -> Any:
+        """Generic call; spec-generated tools pass json_body / content and the spec path ("/system/orgs")."""
+        if json_body is not None and body is None:
+            body = json_body
+        extra_headers = dict(headers or {})
+        if content_type:
+            extra_headers["Content-Type"] = content_type
         http = self._http or _get_shared_http_client()
         url = f"{self.base_url}/{path.lstrip('/')}"
         query = {k: v for k, v in (params or {}).items() if v is not None}
@@ -220,10 +239,12 @@ class VsaClient:
             t0 = time.monotonic()
             resp: httpx.Response | None = None
             error: VsaError | None = None
-            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+            headers = {**extra_headers, "Authorization": f"Bearer {token}", "Accept": "application/json"}
             try:
                 kwargs: dict[str, Any] = {"params": query, "headers": headers}
-                if body is not None:
+                if content is not None:
+                    kwargs["content"] = content
+                elif body is not None:
                     kwargs["json"] = body
                 resp = await http.request(method, url, **kwargs)
                 status = resp.status_code
@@ -242,7 +263,7 @@ class VsaClient:
 
             # 429 is refused before processing, so any method may retry it; other
             # failures are retried only for reads, so a write never runs twice.
-            retryable = status == 429 or (method == "GET" and (status == 0 or status >= 500))
+            retryable = status == 429 or (method == "GET" and not side_effect and (status == 0 or status >= 500))
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
