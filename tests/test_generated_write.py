@@ -1,0 +1,139 @@
+"""Prepared write, delete and restricted-read tools: what the description says, what is withheld, how a list is paged."""
+import json
+
+import httpx
+import pytest
+from mcp.server.fastmcp import FastMCP
+
+from kaseya_vsa_mcp.api_client import VsaClient, VsaCredentials
+from kaseya_vsa_mcp.tools import generated as G
+from kaseya_vsa_mcp.tools import generated_shape
+from kaseya_vsa_mcp.tools.generated_ops import OPS
+
+CHANGING = [o for o in OPS if o["cls"] in ("write", "high_risk")]
+
+
+def _app(handler, served=("read",), names=None):
+    def transport(request):
+        if request.url.path.endswith("/auth"):
+            return httpx.Response(200, json={"Result": {"Token": "t", "SessionExpiration": "2999-01-01T00:00:00Z"}, "ResponseCode": 0})
+        return handler(request)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(transport))
+    client = VsaClient(VsaCredentials("https://vsa.example.test/api/v1.0", "u", "p"), http_client=http)
+    app = FastMCP("t")
+    G.register(app, lambda: client, check_grant=lambda n: True, served=served, shape=generated_shape.shape,
+               existing=[o["name"] for o in OPS if names is not None and o["name"] not in names])
+    return app
+
+
+async def _call(app, name, args):
+    res = await app.call_tool(name, args)
+    content = res[0] if isinstance(res, tuple) else res
+    return "".join(c.text for c in content)
+
+
+def test_counts():
+    by = {}
+    for o in OPS:
+        by[o["cls"]] = by.get(o["cls"], 0) + 1
+    assert len(CHANGING) == 101 and by["read"] + by["restricted_read"] == 128
+
+
+def test_every_changing_tool_says_what_it_changes():
+    for o in CHANGING:
+        assert G.EFFECTS.get(o["name"]), o["name"]
+    assert not set(G.EFFECTS) - {o["name"] for o in CHANGING}
+
+
+@pytest.mark.asyncio
+async def test_descriptions_and_no_confirm():
+    app = _app(lambda r: httpx.Response(200, json={}), served=("read", "restricted_read", "write", "high_risk"))
+    tools = {t.name: t for t in await app.list_tools()}
+    assert len(tools) == len(OPS)
+    for o in CHANGING:
+        t = tools[o["name"]]
+        assert "confirm" not in t.inputSchema["properties"]
+        assert "changes data" in t.description and G.EFFECTS[o["name"]] in t.description
+        assert "[not yet tested with a live account]" in t.description
+        assert t.meta["requiresExplicitGrant"] is True
+    for t in tools.values():
+        assert "[not yet tested with a live account]" in t.description
+
+
+def test_default_served_is_reads_only():
+    assert G.SERVED == ("read",)
+
+
+@pytest.mark.asyncio
+async def test_the_change_is_sent_once_with_its_body():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"Result": {"OrgId": 9}, "ResponseCode": 0, "Status": "OK", "Error": "None"})
+
+    app = _app(handler, served=("write",), names={"kaseya_vsa_gen_add_organization"})
+    out = json.loads(await _call(app, "kaseya_vsa_gen_add_organization", {"body": {"OrgName": "X"}}))
+    assert out["Result"] == {"OrgId": 9}
+    assert len(seen) == 1 and seen[0].method == "POST" and json.loads(seen[0].content) == {"OrgName": "X"}
+
+
+@pytest.mark.asyncio
+async def test_secrets_are_not_returned_by_a_change_answer():
+    def handler(request):
+        return httpx.Response(200, json={"Result": {"UserId": 3, "AdminName": "a", "AdminPassword": "pw", "ApiToken": "t"}, "ResponseCode": 0})
+
+    app = _app(handler, served=("high_risk",), names={"kaseya_vsa_gen_add_user"})
+    out = await _call(app, "kaseya_vsa_gen_add_user", {"body": {"AdminName": "a", "AdminPassword": "pw"}})
+    assert "AdminPassword" not in out and "ApiToken" not in out and "AdminName" in out
+
+
+@pytest.mark.asyncio
+async def test_restricted_answer_drops_secret_keys():
+    rows = [{"Name": "a", "Password": "s", "ProductKey": "K", "LicenseCode": "L", "Domain": "d"}]
+    app = _app(lambda r: httpx.Response(200, json={"Result": rows, "ResponseCode": 0}),
+               served=("restricted_read",), names={"kaseya_vsa_gen_get_credentials", "kaseya_vsa_gen_get_software_licences"})
+    for name in ("kaseya_vsa_gen_get_credentials", "kaseya_vsa_gen_get_software_licences"):
+        out = await _call(app, name, {"agent_id": "1"})
+        assert "Password" not in out and "ProductKey" not in out and "LicenseCode" not in out and '"Domain":"d"' in out
+
+
+def test_custom_field_reads_are_restricted():
+    by = {o["name"]: o for o in OPS}
+    assert by["kaseya_vsa_gen_get_agent_custom_fields"]["cls"] == "restricted_read"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expr", ["Password eq 'x'", "AdminPassword", "tolower(ApiToken) eq 'a'", "contains(ProductKey,'A')"])
+async def test_filter_and_sort_cannot_name_a_withheld_field(expr):
+    seen = []
+    app = _app(lambda r: seen.append(r) or httpx.Response(200, json={"Result": [], "ResponseCode": 0}),
+               names={"kaseya_vsa_gen_get_agents"})
+    for arg in ("filter", "orderby"):
+        err = json.loads(await _call(app, "kaseya_vsa_gen_get_agents", {arg: expr}))["error"]
+        assert err["code"] == "invalid_argument" and "withheld" in err["message"]
+    assert not seen
+    ok = await _call(app, "kaseya_vsa_gen_get_agents", {"filter": "AgentName eq 'x'"})
+    assert "error" not in ok and len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_paging_says_how_to_get_the_next_page():
+    rows = [{"AgentId": i} for i in range(20)]
+    app = _app(lambda r: httpx.Response(200, json={"Result": rows, "TotalRecords": 95, "ResponseCode": 0}),
+               names={"kaseya_vsa_gen_get_agents"})
+    out = json.loads(await _call(app, "kaseya_vsa_gen_get_agents", {"top": 20, "skip": 40}))
+    assert "skip=60" in out["paging"] and len(out["Result"]) == 20
+    last = _app(lambda r: httpx.Response(200, json={"Result": rows, "TotalRecords": 20, "ResponseCode": 0}),
+                names={"kaseya_vsa_gen_get_agents"})
+    assert "paging" not in json.loads(await _call(last, "kaseya_vsa_gen_get_agents", {}))
+
+
+@pytest.mark.asyncio
+async def test_a_cut_page_says_to_use_a_smaller_top():
+    rows = [{"AgentId": i} for i in range(80)]
+    app = _app(lambda r: httpx.Response(200, json={"Result": rows, "TotalRecords": 300, "ResponseCode": 0}),
+               names={"kaseya_vsa_gen_get_agents"})
+    out = json.loads(await _call(app, "kaseya_vsa_gen_get_agents", {"top": 80, "skip": 10}))
+    assert "smaller top" in out["paging"] and "skip=10" in out["paging"] and "skip=90" in out["paging"]

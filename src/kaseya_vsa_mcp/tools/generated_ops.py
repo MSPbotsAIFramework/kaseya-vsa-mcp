@@ -1,5 +1,12 @@
 """Generated from the vendor OpenAPI spec by t725 gen_tools.py. Do not edit by hand."""
 SPEC_VERSION = 'v1.0 (VSA 9 help, help.vsa9.kaseya.com)'
+# No live VSA account has called these tools yet; their descriptions say so. Set to False once they have been tested.
+UNTESTED = True
+# Response keys never returned: passwords, tokens, keys and license codes of machines and accounts, and custom field values.
+DROP_FIELDS = ('password', 'adminpassword', 'secret', 'token', 'apitoken', 'sessiontoken', 'privatekey', 'productkey', 'licensekey',
+               'licensecode', 'customfields', 'credentialpassword')
+DROP_PATTERN = r'passw|passwd|secret|token|apikey|api_key|privatekey|private_key|productkey|licensekey|licensecode|credential'
+from .generated_notes import EFFECTS  # noqa: E402
 OPS = [{'name': 'kaseya_vsa_gen_get_assets',
   'method': 'GET',
   'path': '/assetmgmt/assets',
@@ -4976,7 +4983,7 @@ OPS = [{'name': 'kaseya_vsa_gen_get_assets',
  {'name': 'kaseya_vsa_gen_get_agent_custom_fields',
   'method': 'GET',
   'path': '/assetmgmt/assets/{agentId}/customfields',
-  'cls': 'read',
+  'cls': 'restricted_read',
   'summary': 'Get Agent Custom Fields. Returns an array of custom fields for a specified agent.',
   'params': [{'py': 'agent_id',
               'wire': 'agentId',
