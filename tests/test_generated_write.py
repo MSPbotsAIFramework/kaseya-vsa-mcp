@@ -191,3 +191,51 @@ async def test_read_with_html_200_unchanged():
     app = _app(lambda r: httpx.Response(200, text="<html>hi</html>", headers={"content-type": "text/html"}))
     out = await _call(app, "kaseya_vsa_gen_get_assets", {})
     assert "raw_response" in out and "Result unknown" not in out
+
+
+def _html_client(seen=None):
+    def transport(request):
+        if request.url.path.endswith("/auth"):
+            return httpx.Response(200, json={"Result": {"Token": "t", "SessionExpiration": "2999-01-01T00:00:00Z"}, "ResponseCode": 0})
+        if seen is not None:
+            seen.append(request)
+        return httpx.Response(200, text="<html>login</html>", headers={"content-type": "text/html"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(transport))
+    return VsaClient(VsaCredentials("https://vsa.example.test/api/v1.0", "u", "p"), http_client=http)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+async def test_client_change_with_html_200_raises_unknown_by_default(method):
+    from kaseya_vsa_mcp.api_client import VsaError
+
+    seen = []
+    client = _html_client(seen)  # strict_write is left at its default (False)
+    with pytest.raises(VsaError) as ei:
+        await client.request(method, "/things/1")
+    assert ei.value.retryable is False
+    assert "Result unknown" in str(ei.value)
+    assert len(seen) == 1  # sent once, never again
+
+
+@pytest.mark.asyncio
+async def test_client_get_with_html_200_still_returns_raw_response():
+    client = _html_client()
+    data = await client.request("GET", "/things/1")
+    assert data == {"raw_response": "<html>login</html>"}
+
+
+@pytest.mark.asyncio
+async def test_generated_write_with_only_raw_response_is_unknown():
+    class Stub:
+        async def request(self, method, path, **kwargs):
+            return {"raw_response": "<html>"}
+
+    app = FastMCP("t")
+    name = "kaseya_vsa_gen_add_organization"
+    G.register(app, lambda: Stub(), check_grant=lambda n: True, served=("write",), shape=generated_shape.shape, guard=generated_shape.guard,
+               existing=[o["name"] for o in OPS if o["name"] != name])
+    out = json.loads(await _call(app, name, {"body": {"OrgName": "X"}}))
+    assert out["error"]["code"] == "upstream_error" and out["error"]["retryable"] is False
+    assert "may already have been carried out" in out["error"]["message"]
