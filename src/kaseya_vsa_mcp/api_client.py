@@ -95,15 +95,46 @@ def classify_status(status_code: int) -> tuple[str, bool]:
     return "upstream_error", True
 
 
+# A write that failed this way never reached the server; any other failure without an answer may have.
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
 class VsaError(Exception):
-    def __init__(self, status_code: int, message: str):
+    """``write`` marks a failed change: it is never reported as retryable, except a 429 (not carried out)."""
+
+    def __init__(self, status_code: int, message: str, *, write: bool = False, refused: bool | None = None):
         self.status_code = status_code
         self.message = message
+        self.write = write
+        # True when VSA is known not to have changed anything (a refusal, or a request never sent)
+        self.refused = refused
         super().__init__(f"Kaseya VSA API error {status_code}: {message}")
 
+    @property
+    def retryable(self) -> bool:
+        return classify_status(self.status_code)[1] and (not self.write or self.status_code == 429)
+
     def to_envelope(self) -> str:
-        code, retryable = classify_status(self.status_code)
-        return error_envelope(code, self.message, retryable)
+        return error_envelope(classify_status(self.status_code)[0], self.message, self.retryable)
+
+
+def _write_error(status_code: int, *, sent: bool = True, detail: str = "") -> VsaError:
+    """The error for a change that got no clear answer. It is sent once and never again."""
+    if not sent:
+        return VsaError(0, "Could not connect to Kaseya VSA. The request was not sent.", write=True, refused=True)
+    what = f"Kaseya VSA answered HTTP {status_code}" if status_code else "Kaseya VSA did not answer"
+    if detail:
+        what += f" ({detail[:300]})"
+    return VsaError(
+        status_code,
+        f"Result unknown: {what}. The change may already have been carried out. "
+        "Check in Kaseya VSA first; do not run it again before that.",
+        write=True,
+        refused=False,
+    )
+
+
+_RATE_LIMITED = "Not carried out: Kaseya VSA is rate limiting. Wait a moment, then send it again."
 
 
 @dataclass(frozen=True)
@@ -160,12 +191,12 @@ class VsaClient:
         try:
             resp = await http.get(f"{self.base_url}/{path}", headers={"Authorization": authorization, "Accept": "application/json"})
         except httpx.TimeoutException as e:
-            raise VsaError(0, "Timed out signing in to Kaseya VSA") from e
+            raise VsaError(0, "Timed out signing in to Kaseya VSA", refused=True) from e
         except httpx.RequestError as e:
-            raise VsaError(0, f"Network error signing in to Kaseya VSA: {type(e).__name__}") from e
+            raise VsaError(0, f"Network error signing in to Kaseya VSA: {type(e).__name__}", refused=True) from e
         logger.info("vsa_auth path=%s status=%s", path, resp.status_code)
         if resp.status_code >= 500:
-            raise VsaError(resp.status_code, f"Kaseya VSA returned HTTP {resp.status_code} while signing in")
+            raise VsaError(resp.status_code, f"Kaseya VSA returned HTTP {resp.status_code} while signing in", refused=True)
         try:
             payload = resp.json()
         except ValueError:
@@ -208,10 +239,31 @@ class VsaClient:
     async def put(self, path: str, body: Any = None) -> Any:
         return await self.request("PUT", path, body=body)
 
-    async def request(self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        *,
+        json_body: Any = None,
+        headers: dict[str, str] | None = None,
+        content: str | bytes | None = None,
+        content_type: str | None = None,
+        side_effect: bool = False,
+        strict_write: bool = False,
+        **_unused: Any,
+    ) -> Any:
+        """Generic call; spec-generated tools pass json_body / content and the spec path ("/system/orgs")."""
+        if json_body is not None and body is None:
+            body = json_body
+        extra_headers = dict(headers or {})
+        if content_type:
+            extra_headers["Content-Type"] = content_type
         http = self._http or _get_shared_http_client()
         url = f"{self.base_url}/{path.lstrip('/')}"
         query = {k: v for k, v in (params or {}).items() if v is not None}
+        write = method != "GET"  # a change is sent once and its redirect is not followed
         token = await self._token()
         refreshed = False
         started = time.monotonic()
@@ -220,17 +272,21 @@ class VsaClient:
             t0 = time.monotonic()
             resp: httpx.Response | None = None
             error: VsaError | None = None
-            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+            headers = {**extra_headers, "Authorization": f"Bearer {token}", "Accept": "application/json"}
             try:
                 kwargs: dict[str, Any] = {"params": query, "headers": headers}
-                if body is not None:
+                if content is not None:
+                    kwargs["content"] = content
+                elif body is not None:
                     kwargs["json"] = body
+                if write:
+                    kwargs["follow_redirects"] = False
                 resp = await http.request(method, url, **kwargs)
                 status = resp.status_code
-            except httpx.TimeoutException:
-                status, error = 0, VsaError(0, f"Timed out calling Kaseya VSA ({method} {path})")
+            except httpx.TimeoutException as e:
+                status, error = 0, _write_error(0, sent=not isinstance(e, _NOT_SENT)) if write else VsaError(0, f"Timed out calling Kaseya VSA ({method} {path})")
             except httpx.RequestError as e:
-                status, error = 0, VsaError(0, f"Network error calling Kaseya VSA ({method} {path}): {type(e).__name__}")
+                status, error = 0, _write_error(0, sent=not isinstance(e, _NOT_SENT)) if write else VsaError(0, f"Network error calling Kaseya VSA ({method} {path}): {type(e).__name__}")
 
             logger.info("vsa_api method=%s path=%s status=%s ms=%d attempt=%d", method, path, status, (time.monotonic() - t0) * 1000, attempt)
 
@@ -242,7 +298,7 @@ class VsaClient:
 
             # 429 is refused before processing, so any method may retry it; other
             # failures are retried only for reads, so a write never runs twice.
-            retryable = status == 429 or (method == "GET" and (status == 0 or status >= 500))
+            retryable = status == 429 or (method == "GET" and not side_effect and (status == 0 or status >= 500))
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
@@ -252,17 +308,28 @@ class VsaClient:
             if error is not None:
                 raise error
             assert resp is not None
-            if resp.status_code >= 400:
-                raise VsaError(resp.status_code, _error_message(resp, path))
+            # An unfollowed redirect is no confirmation of a change either.
+            if resp.status_code >= 400 or (write and resp.status_code >= 300):
+                if write and (resp.status_code >= 500 or resp.status_code == 408 or resp.status_code < 400):
+                    raise _write_error(resp.status_code, detail=_error_message(resp, path))
+                if write and resp.status_code == 429:
+                    raise VsaError(429, _RATE_LIMITED, write=True, refused=True)
+                raise VsaError(resp.status_code, _error_message(resp, path), write=write, refused=True if write else None)
+            if strict_write and resp.status_code == 204:
+                return {"no_content": True}  # tells an empty 204 (done) from an empty 200 (not a confirmation)
             if not resp.content or not resp.content.strip():
                 return None
             try:
                 payload = resp.json()
             except ValueError:
+                if write:  # a change answered with a non-JSON page is no confirmation either way
+                    raise _write_error(resp.status_code, detail="the answer was not JSON")
                 return {"raw_response": resp.text[:2000]}
             # VSA wraps responses as {Result, ResponseCode, Status, Error[, TotalRecords]}.
             if isinstance(payload, dict) and str(payload.get("ResponseCode", "0")) not in ("0", "None") and payload.get("Error"):
-                raise VsaError(400, f"Kaseya VSA rejected the request for {path}: {str(payload.get('Error'))[:500]}")
+                raise VsaError(400, f"Kaseya VSA rejected the request for {path}: {str(payload.get('Error'))[:500]}", write=write, refused=True if write else None)
+            if strict_write and isinstance(payload, dict) and str(payload.get("ResponseCode", "0")) not in ("0", "None"):
+                raise VsaError(400, f"Kaseya VSA rejected the request for {path}: ResponseCode {str(payload.get('ResponseCode'))[:20]} {str(payload.get('Status') or '')[:200]}", write=True, refused=True)
             return payload
 
 
