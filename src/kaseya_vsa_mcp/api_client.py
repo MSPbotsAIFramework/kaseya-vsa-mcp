@@ -322,7 +322,7 @@ class VsaClient:
             try:
                 payload = resp.json()
             except ValueError:
-                if strict_write:
+                if write:  # a change answered with a non-JSON page is no confirmation either way
                     raise _write_error(resp.status_code, detail="the answer was not JSON")
                 return {"raw_response": resp.text[:2000]}
             # VSA wraps responses as {Result, ResponseCode, Status, Error[, TotalRecords]}.

@@ -176,3 +176,18 @@ async def test_custom_field_value_cannot_be_filtered_on():
     app = _app(lambda r: httpx.Response(200, json={"Result": [], "ResponseCode": 0}), names={"kaseya_vsa_gen_get_service_desk_custom_fields"})
     out = json.loads(await _call(app, "kaseya_vsa_gen_get_service_desk_custom_fields", {"service_desk_id": "1", "filter": "FieldValue eq 'x'"}))
     assert out["error"]["code"] == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_write_with_html_200_is_unknown_not_retryable():
+    app = _app(lambda r: httpx.Response(200, text="<html>login</html>", headers={"content-type": "text/html"}))
+    out = json.loads(await _call(app, "kaseya_vsa_gen_add_organization", {"body": {"OrgName": "X"}}))
+    assert out["error"]["code"] == "upstream_error" and out["error"]["retryable"] is False
+    assert "Result unknown" in out["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_read_with_html_200_unchanged():
+    app = _app(lambda r: httpx.Response(200, text="<html>hi</html>", headers={"content-type": "text/html"}))
+    out = await _call(app, "kaseya_vsa_gen_get_assets", {})
+    assert "raw_response" in out and "Result unknown" not in out

@@ -478,6 +478,8 @@ def _build_fn(op, client_factory, check_grant, guard=None, shape=None):
             again = getattr(exc, "retryable", None)  # the client knows a refusal sent as a 500 from an outage
             again = again if isinstance(again, bool) else st in (0, 429) or st >= 500
             return error_envelope(code, msg, st == 429 or again, st)
+        if is_write and isinstance(data, dict) and set(data) == {"raw_response"}:  # non-JSON 200 to a change: unknown
+            return error_envelope("upstream_error", UNKNOWN, False)
         if is_write and op["name"] in ACK_ID and not (isinstance(data, dict) and data.get(ACK_KEY) not in (None, "")):
             return error_envelope("upstream_error", "The vendor answered without the id of the record. " + UNKNOWN, False)
         if data is None:
